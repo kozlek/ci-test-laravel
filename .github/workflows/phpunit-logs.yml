@@ -56,6 +56,9 @@ jobs:
             composer update --prefer-stable --prefer-dist --no-interaction --no-progress --with="phpunit/phpunit:~11.5.50" && break
             sleep 10
           done
+      - uses: Mergifyio/setup-cli@v1
+        with:
+          mergify_cli_version: "2026.12.28"
       - name: Warm up, untimed
         continue-on-error: true
         run: |
@@ -67,47 +70,36 @@ jobs:
           DYNAMODB_ENDPOINT: "http://localhost:8888"
           AWS_ACCESS_KEY_ID: "randomKey"
           AWS_SECRET_ACCESS_KEY: "randomSecret"
-      - name: Time the listing, three times
-        run: |
-          for i in 1 2 3; do
-            start=$(date +%s.%N)
-            vendor/bin/phpunit --display-deprecation --fail-on-deprecation --no-coverage --list-tests-xml "$RUNNER_TEMP/list.xml" > /dev/null 2>&1
-            end=$(date +%s.%N)
-            echo "listing $i: $(python3 -c "print(f'{$end - $start:.1f}')") s, $(grep -c '<testMethod' "$RUNNER_TEMP/list.xml") tests"
-          done
-        env:
-          DB_PORT: ${{ job.services.mysql.ports['3306'] }}
-          DB_USERNAME: "root"
-          DYNAMODB_CACHE_TABLE: "laravel_dynamodb_test"
-          DYNAMODB_ENDPOINT: "http://localhost:8888"
-          AWS_ACCESS_KEY_ID: "randomKey"
-          AWS_SECRET_ACCESS_KEY: "randomSecret"
       - name: Run the tests with each log, alternating
         run: |
           set +e
           i=0
-          for way in plain both verbose teamcity events plain both verbose teamcity events plain both; do
+          d=/tmp/probe-logs; mkdir -p "$d" /dev/shm/probe-logs
+          for way in plain junit teamcity both tcnull tcshm mergify mergify tcshm tcnull both teamcity junit plain plain junit teamcity both tcnull tcshm mergify; do
             i=$((i + 1))
-            rm -f "$RUNNER_TEMP"/events.txt "$RUNNER_TEMP"/teamcity.txt
+            rm -f "$d"/* /dev/shm/probe-logs/*
             case $way in
-              plain) extra=() ;;
-              both) extra=(--log-events-verbose-text "$RUNNER_TEMP/events.txt" --log-teamcity "$RUNNER_TEMP/teamcity.txt") ;;
-              verbose) extra=(--log-events-verbose-text "$RUNNER_TEMP/events.txt") ;;
-              events) extra=(--log-events-text "$RUNNER_TEMP/events.txt") ;;
-              teamcity) extra=(--log-teamcity "$RUNNER_TEMP/teamcity.txt") ;;
+              plain|mergify) extra=() ;;
+              junit) extra=(--log-junit "$d/junit.xml") ;;
+              teamcity) extra=(--log-teamcity "$d/teamcity.txt") ;;
+              both) extra=(--log-junit "$d/junit.xml" --log-teamcity "$d/teamcity.txt") ;;
+              tcnull) extra=(--log-junit "$d/junit.xml" --log-teamcity /dev/null) ;;
+              tcshm) extra=(--log-junit "$d/junit.xml" --log-teamcity /dev/shm/probe-logs/teamcity.txt) ;;
             esac
             echo "::group::run $i, $way"
             start=$(date +%s.%N)
-            vendor/bin/phpunit --display-deprecation --fail-on-deprecation --no-coverage "${extra[@]}" > "$RUNNER_TEMP/out.log" 2>&1
-            status=$?
+            if [ "$way" = mergify ]; then
+              mergify ci test -- vendor/bin/phpunit --display-deprecation --fail-on-deprecation --no-coverage 2>&1 | tee "$RUNNER_TEMP/out.log" > /dev/null
+            else
+              vendor/bin/phpunit --display-deprecation --fail-on-deprecation --no-coverage "${extra[@]}" 2>&1 | tee "$RUNNER_TEMP/out.log" > /dev/null
+            fi
             end=$(date +%s.%N)
-            tail -3 "$RUNNER_TEMP/out.log"
+            grep -E '^Time: ' "$RUNNER_TEMP/out.log"
             echo "::endgroup::"
-            sizes=$(ls -l "$RUNNER_TEMP"/events.txt "$RUNNER_TEMP"/teamcity.txt 2>/dev/null | awk '{printf "%s %d MB, ", $NF, $5/1048576}')
-            lines=$(wc -l < "$RUNNER_TEMP/events.txt" 2>/dev/null || echo 0)
-            echo "run $i, $way: $(python3 -c "print(f'{$end - $start:.1f}')") s, exit $status, ${sizes}events lines $lines"
+            sizes=$(ls -l "$d"/* /dev/shm/probe-logs/* 2>/dev/null | awk '{printf "%s %.1f MB, ", $NF, $5/1048576}')
+            clock=$(grep -oE '^Time: [0-9:.]+' "$RUNNER_TEMP/out.log" | head -1)
+            echo "run $i, $way: wall $(python3 -c "print(f'{$end - $start:.2f}')") s, phpunit ${clock#Time: }, ${sizes}"
           done
-          head -40 "$RUNNER_TEMP/events.txt" 2>/dev/null || true
         env:
           DB_PORT: ${{ job.services.mysql.ports['3306'] }}
           DB_USERNAME: "root"
