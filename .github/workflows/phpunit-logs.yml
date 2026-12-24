@@ -70,25 +70,42 @@ jobs:
           DYNAMODB_ENDPOINT: "http://localhost:8888"
           AWS_ACCESS_KEY_ID: "randomKey"
           AWS_SECRET_ACCESS_KEY: "randomSecret"
-      - name: Trace the end of a run through mergify
+      - name: Time small writes, then TeamCity through a buffered stream, alternating
         run: |
           set +e
-          command -v strace || sudo apt-get install -y -qq strace > /dev/null
-          args=(--display-deprecation --fail-on-deprecation --no-coverage)
-          for i in 1 2 3; do
-            start=$(date +%s.%N)
-            echo "::group::trace $i, start $start"
-            RUST_LOG='warn,mergify=info,reqwest=debug,hyper_util=debug' strace -f --seccomp-bpf -ttt -e trace=execve,exit_group,connect -e signal=none -o "$RUNNER_TEMP/strace-$i.txt" \
-              mergify ci test -- vendor/bin/phpunit "${args[@]}" > "$RUNNER_TEMP/out-$i.log" 2> "$RUNNER_TEMP/err-$i.log"
-            end=$(date +%s.%N)
-            echo "start $start end $end"
-            grep -E 'execve|exit_group|connect' "$RUNNER_TEMP/strace-$i.txt" | grep -vE 'ENOENT|resumed>' | awk -v s=$start '{ $2 = sprintf("%.3f", $2 - s); print }' | cut -c1-260 | tail -60
-            echo "-- stderr"
-            sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$RUNNER_TEMP/err-$i.log" | grep -vE 'pool|checkout' | tail -30 | cut -c1-220
-            echo "-- last output"
-            grep -nE '^Time: |Mergify Test Engine' "$RUNNER_TEMP/out-$i.log"
-            echo "::endgroup::"
+          cat > "$RUNNER_TEMP/writes.php" <<'PHP'
+          <?php
+          $target = $argv[1]; $n = (int)$argv[2];
+          $f = fopen($target, 'wb');
+          $t = hrtime(true);
+          for ($i = 0; $i < $n; $i++) { fwrite($f, "##teamcity[testStarted"); fwrite($f, " name='testSomething$i'"); fwrite($f, " locationHint='php_qn:///x/y/Z.php::\\Z::t'"); fwrite($f, " flowId='123'"); fwrite($f, "]\n"); }
+          $w = hrtime(true);
+          fclose($f);
+          printf("%-60s %.3f s for %d writes, close %.3f s\n", $target, ($w - $t) / 1e9, $n * 5, (hrtime(true) - $w) / 1e9);
+          PHP
+          for r in 1 2 3; do
+            for t in /tmp/w.txt /dev/null /dev/shm/w.txt php://temp php://filter/write=zlib.deflate/resource=/tmp/w.z "php://filter/write=string.rot13|string.rot13/resource=/tmp/w2.txt"; do
+              php "$RUNNER_TEMP/writes.php" "$t" 36000
+            done
           done
+          d=/tmp/probe-logs; mkdir -p "$d"
+          args=(--display-deprecation --fail-on-deprecation --no-coverage)
+          for way in plain both deflate teamcity teamcity deflate both plain plain both deflate teamcity; do
+            rm -f "$d"/*
+            case $way in
+              plain) extra=() ;;
+              both) extra=(--log-junit "$d/junit.xml" --log-teamcity "$d/teamcity.txt") ;;
+              deflate) extra=(--log-junit "$d/junit.xml" --log-teamcity "php://filter/write=zlib.deflate/resource=$d/teamcity.z") ;;
+              teamcity) extra=(--log-teamcity "$d/teamcity.txt") ;;
+            esac
+            start=$(date +%s.%N)
+            vendor/bin/phpunit "${args[@]}" "${extra[@]}" > "$RUNNER_TEMP/out.log" 2>&1
+            end=$(date +%s.%N)
+            clock=$(grep -oE '^Time: [0-9:.]+' "$RUNNER_TEMP/out.log" | head -1)
+            sizes=$(ls -l "$d"/* 2>/dev/null | awk '{printf "%s %.1f MB, ", $NF, $5/1048576}')
+            echo "run $way: wall $(python3 -c "print(f'{$end - $start:.2f}')") s, phpunit ${clock#Time: }, ${sizes}"
+          done
+          php -r '$z = file_get_contents("/tmp/probe-logs/teamcity.z"); $t = @gzinflate($z); echo $t === false ? "no inflate\n" : "inflated " . strlen($t) . " bytes, " . substr_count($t, "testStarted") . " testStarted\n";'
         env:
           DB_PORT: ${{ job.services.mysql.ports['3306'] }}
           DB_USERNAME: "root"
