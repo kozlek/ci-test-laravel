@@ -69,12 +69,12 @@ jobs:
           DYNAMODB_ENDPOINT: "http://localhost:8888"
           AWS_ACCESS_KEY_ID: "randomKey"
           AWS_SECRET_ACCESS_KEY: "randomSecret"
-      - name: Run the tests as is and through mergify, three times each
+      - name: Run the tests as is, with the logs mergify adds, and through mergify, three times each
         run: |
           set +e
           rows=()
           i=0
-          for way in as-is mergify mergify as-is as-is mergify; do
+          for way in as-is logs mergify mergify logs as-is logs as-is mergify; do
             i=$((i + 1))
             log="$RUNNER_TEMP/run-$i.log"
             :
@@ -82,6 +82,8 @@ jobs:
             start=$(date +%s.%N)
             if [ "$way" = mergify ]; then
               mergify ci test -- vendor/bin/phpunit --display-deprecation --fail-on-deprecation --no-coverage 2>&1 | tee "$log"
+            elif [ "$way" = logs ]; then
+              vendor/bin/phpunit --display-deprecation --fail-on-deprecation --no-coverage --log-junit "$RUNNER_TEMP/junit-$i.xml" --log-teamcity "$RUNNER_TEMP/teamcity-$i.txt" 2>&1 | tee "$log"
             else
               vendor/bin/phpunit --display-deprecation --fail-on-deprecation --no-coverage 2>&1 | tee "$log"
             fi
@@ -90,7 +92,7 @@ jobs:
             echo "::endgroup::"
             tests=$(grep -oE '^(OK \([0-9]+ tests?|Tests: [0-9]+)' "$log" | grep -oE '[0-9]+' | head -1)
             compiled=$(grep -cE '^\s*Compiling ' "$log" || true)
-            step=$(python3 -c "print(f'{$end - $start:.0f}')")
+            step=$(python3 -c "print(f'{$end - $start:.2f}')")
             rows+=("| $i | $way | $step s | $tests | $compiled | $status |")
             echo "run $i, $way: step $step s, $tests tests, $compiled compiled, exit $status"
           done
@@ -101,7 +103,7 @@ jobs:
             echo
             echo "Mergify's report of the last run through mergify:"
             echo '```'
-            sed -n '/=\+ Mergify Test Engine =\+/,$p' "$RUNNER_TEMP/run-6.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | head -60
+            sed -n '/=\+ Mergify Test Engine =\+/,$p' "$RUNNER_TEMP/run-9.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | head -60
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
         env:
